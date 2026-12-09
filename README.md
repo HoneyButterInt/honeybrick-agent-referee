@@ -4,6 +4,10 @@
 
 A sign-off gate for AI agent pipelines. Agents can build, test and ship work on their own; the referee stands between them and every gate, checks the evidence itself, and only lets work through when the tests really ran and a person approved it with a hardware security key. Python 3, standard library only.
 
+Two phases:
+- **Phase Zero: Referee Setup.** The referee is installed and proven before any work starts (gate `L0`). Done once per install.
+- **Phase One: Prompted Task.** Each job you ask for gets its own gate, its targets locked by a human sign-off, and is checked until it's done.
+
 ## License
 
 Public to read, not to use. You may not copy, change, run or share this code without written permission from Honey Brick Studios. See `LICENSE`.
