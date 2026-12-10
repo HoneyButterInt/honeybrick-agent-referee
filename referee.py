@@ -1,5 +1,5 @@
 """
-REFEREE: a sign-off gate for AI agent pipelines (v1.11)
+REFEREE: a sign-off gate for AI agent pipelines (v1.12)
 
 Standard library only. Nothing to download.
 
@@ -25,6 +25,12 @@ What it does (plain words):
   a whole report of approvals (each item approve or reject); a report is ONE
   record: every item counts, or none of it does. Art
   approvals and rule changes are always tapped on their own.
+- Jobs (v1.12): the policy holds ONE job_template. A person's security-key tap
+  on a job card opens a JOB-... gate from it, locks the job's targets (name +
+  SHA-256 each) and assigns its reviewers, so the policy file never changes for
+  a new job. A card can't be edited or reused. Every job build and its final
+  tap cite the card's target list. Each template base check needs a held-out
+  fixture rule at install.
 - Anything missing, broken or unclear = NO.
 
 Mode on one PC: "alarm". It CATCHES changes to its book, policy, program files,
@@ -34,7 +40,7 @@ accepted one-PC limits.
 
 History: 28 rounds of independent adversarial review (a different AI model than
 the one that wrote it), each round's findings fixed and pinned by a regression
-test (135 in run_checks.py), plus 32 Human Sign-Off checks (SO-*).
+test (135 in run_checks.py), plus 32 Human Sign-Off checks (SO-*) and 8 job card checks (JC-*).
 """
 import copy, functools, glob, hashlib, hmac, io, json, math, os, secrets, threading, time, zipfile
 from contextlib import contextmanager
@@ -53,6 +59,10 @@ MAX_TTL = 86400
 GRANT_MARGIN_S = 5      # a grant-bound step must be stamped at least this long before the grant ends
 GATE_FIELDS = {"title", "requires_gates", "required_roles", "required_tests", "needs_review",
                "required_approvals", "allowed_actions", "needs_art_ref"}
+JOB_PREFIX = "JOB-"     # v0.40: gates named JOB-... come only from tapped job cards, never the rule file
+JOB_TEMPLATE_FIELDS = GATE_FIELDS - {"title"}
+JOB_MAX_TARGETS = 10000
+JOB_CARD_KEYS = ("job", "title", "targets", "reviewers", "nonce", "by")
 RESERVED_NAMES = {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
 ARCHIVE_MAGIC = (b"PK", b"\x1f\x8b", b"7z\xbc\xaf\x27\x1c", b"Rar!", b"\xfd7zXZ\x00", b"BZh", b"\x28\xb5\x2f\xfd", b"MSCF")
 
@@ -105,6 +115,7 @@ def _norm_entry(name):
 
 # ---------- secret check: passwords and keys never go into the referee's keeping ----------
 import re as _re
+JOB_RE = _re.compile(r"JOB-[A-Za-z0-9_-]{1,48}")   # v0.40 job card names
 _SECRET_PATTERNS = [
     ("an API key (sk-...)", _re.compile(rb"\bsk-(?:ant-)?[A-Za-z0-9_\-]{20,}")),
     ("a GitHub token", _re.compile(rb"\bgh[pousr]_[A-Za-z0-9]{30,}")),
@@ -388,8 +399,10 @@ def _hex_bytes(s, lo, hi):
 
 def approver_roles(policy):
     """Every role that can approve somewhere. People in these roles must sign with a security key."""
+    tpl = policy.get("job_template")                # v0.40: a role that can open or approve jobs is an approver too
+    extra = tpl.get("required_approvals", []) if isinstance(tpl, dict) and isinstance(tpl.get("required_approvals"), list) else []
     return {r for g in policy.get("gates", {}).values() for r in g.get("required_approvals", [])
-            if isinstance(r, str)}
+            if isinstance(r, str)} | {r for r in extra if isinstance(r, str)}
 
 
 def actor_signer_problem(a, at=None, approvers=frozenset()):
@@ -1415,6 +1428,24 @@ class Referee:
                 return False
             if "title" in g and not isinstance(g["title"], str):
                 return False
+        if any(isinstance(n, str) and n.casefold().startswith(JOB_PREFIX.casefold()) for n in pol["gates"]):
+            return False                         # JOB-... names belong to tapped job cards only
+        if any(isinstance(x, str) and x.casefold().startswith(JOB_PREFIX.casefold())
+               for g in pol["gates"].values() for x in g.get("requires_gates", [])):
+            return False                         # a rulebook gate can never rest on a job a card fills in
+        if "job_template" in pol:                # v0.40: the In-Flight wrapper every job card uses
+            t = pol["job_template"]
+            if not isinstance(t, dict) or set(t) - JOB_TEMPLATE_FIELDS:
+                return False
+            for k in ("requires_gates", "required_roles", "required_tests", "required_approvals", "allowed_actions"):
+                if not (isinstance(t.get(k), list) and all(isinstance(x, str) for x in t[k])):
+                    return False
+            if t.get("needs_review") is not True or not t["required_approvals"] or not t["required_tests"]:
+                return False                     # a job can never switch off the review or the final tap
+            if "needs_art_ref" in t:
+                return False                     # every job build cites its card; the template can't say otherwise
+            if not t["requires_gates"] or any(g not in pol["gates"] for g in t["requires_gates"]):
+                return False                     # every job sits behind a rulebook gate (the Pre-Flight Check)
         cap = pol.get("repair_cap", 3)
         if type(cap) is not int or cap < 1:
             return False
@@ -1663,6 +1694,8 @@ class Referee:
         Once an outside copy exists, it goes through the same locked, recovering read as state()."""
         with self._locked():
             es = self._read(skip_anchor=True)
+            if not isinstance(es[0]["body"], dict) or "_seq" in es[0]["body"]:
+                raise Denied("fail closed: the start record carries the referee's own sequence field")
             if not _is_sha(es[0]["body"].get("install_salt")):
                 raise Denied("fail closed: the start record has no install salt (an older setup): set up again")
             try:
@@ -2423,6 +2456,8 @@ class Referee:
                 g = st["policy"]["gates"].get(it["gate"])
                 if not g or a.get("role") not in g.get("required_approvals", []):
                     return None
+                if g.get("job_card_sha256") is not None and (typ != "APPROVAL" or it.get("art_ref") != g["job_card_sha256"]):
+                    return None                    # a job decision counts only for the card it cites
             return who, c, sorted({it["gate"] for it in items})
         except Exception:
             return None
@@ -2481,7 +2516,7 @@ class Referee:
             exact = (isinstance(h, dict) and set(h) == {"who", "counter", "gates"} and type(h["counter"]) is int
                      and type(h["who"]) is str and type(h["gates"]) is list and all(type(g) is str for g in h["gates"]))
             if tap is None or not exact or [h["who"], h["counter"], h["gates"]] != list(tap) \
-                    or st["wa_counters"].get(tap[0], 0) >= tap[1]:
+                    or self._decided_since(st, *tap):
                 raise Denied(f"ALARM: a hold does not match a genuine kept tap ({rc})")
             rejects = (typ == "APPROVAL" and body.get("decision") == "reject") or \
                       (typ == "APPROVAL_BATCH" and self._report_rejects(body))
@@ -2501,18 +2536,26 @@ class Referee:
             raise Denied(f"ALARM: a hold names a kept tap the rules would accept ({rc})")
         rejects = tap is not None and ((typ == "APPROVAL" and body.get("decision") == "reject")
                                        or (typ == "APPROVAL_BATCH" and self._report_rejects(body)))
-        if rejects and st["wa_counters"].get(tap[0], 0) < tap[1]:
+        if rejects and not self._decided_since(st, *tap):
             raise Denied(f"ALARM: an incident set aside a person's genuine tapped rejection ({rc})")
+
+    @staticmethod
+    def _decided_since(st, who, counter, gates):
+        """v0.40: a kept tap is overtaken only by that person's newer DECISION at every gate it names
+        (a tap on anything else -- a job card, an assignment -- overtakes nothing)."""
+        return all(st["wa_decided"].get((who, g), 0) >= counter for g in gates)
 
     def _held(self, st, gate):
         """A genuine kept report or rejection that a rule kept out of the book holds every gate it named
-        until the same person's key taps again (a recorded tap with a higher counter)."""
+        until the same person's key taps a new DECISION naming that gate (v0.40: a tap on anything else --
+        a job card, an assignment -- no longer lifts it)."""
         for inc in st["incidents"]:
             h = inc.get("held") if isinstance(inc, dict) else None
             if not (isinstance(h, dict) and isinstance(h.get("gates"), list) and isinstance(h.get("who"), str)
                     and type(h.get("counter")) is int):
                 continue
-            if gate in h["gates"] and st["wa_counters"].get(h["who"], 0) <= h["counter"]:
+            if gate in h["gates"] and st["wa_decided"].get((h["who"], gate), 0) <= h["counter"] \
+                    and (h["who"], gate, h["counter"]) not in st["released"]:
                 return h
         return None
 
@@ -2598,6 +2641,10 @@ class Referee:
             self._commit("INCIDENT", {"what": f"a kept {typ} that is not a registered approver's tap for this "
                                               f"install was set aside", "receipt": name}, entries)
             return
+        if "_seq" in body:                        # never overwritten for the check, then written as it was:
+            self._commit("INCIDENT", {"what": f"a kept {typ} carrying the referee's own sequence field "
+                                              f"(not a signed field) was set aside", "receipt": name}, entries)
+            return
         try:
             try:
                 self._validate(st, typ, dict(body, _seq=st["seq"] + 1), self.now())
@@ -2613,7 +2660,7 @@ class Referee:
                       (typ == "REVIEW" and body.get("verdict") == "FAIL") or \
                       (typ == "APPROVAL" and body.get("decision") == "reject") or \
                       (typ == "APPROVAL_BATCH" and self._report_rejects(body))
-            if approval and st["wa_counters"].get(tap[0], 0) >= tap[1]:
+            if approval and self._decided_since(st, *tap):
                 # that person has tapped again since (decided by the counter, not by any text): their
                 # newer decision stands
                 self._commit("INCIDENT", {"what": f"a kept {typ} by {tap[0]} was overtaken by a newer tap and set "
@@ -2726,6 +2773,8 @@ class Referee:
         "APPROVAL":  ("by",       ("gate", "candidate_id", "decision", "nonce", "art_ref"), "human"),
         "ASSIGN":    ("by",       ("gate", "role", "reviewer", "nonce"), "human"),
         "ACTOR_UP":  ("by",       ("actor", "nonce"), "human"),
+        "JOB_CARD":  ("by",       ("job", "title", "targets", "reviewers", "nonce"), "human"),
+        "HOLD_RELEASE": ("by",    ("gate", "held_counter", "nonce"), "human"),
     }
 
     def _sig_ok(self, st, actor, payload, sig, typ=None):
@@ -2818,6 +2867,8 @@ class Referee:
                 role = st["actors"].get(who, {}).get("role")
                 self._fail_build(st, cand, "approval", f"{role} rejected this", n)
         st["wa_counters"][who] = c
+        for it in items:                          # v0.40: a hold lifts only on a new decision naming its gate
+            st["wa_decided"][(who, it["gate"])] = c
 
     def _v_APPROVAL_BATCH(self, st, b, ts):
         """The live check: the whole report applied to a scratch copy of the state."""
@@ -2991,7 +3042,7 @@ class Referee:
         sha = b["artifact_sha256"]
         if not _is_sha(sha):
             raise Denied("build fingerprint malformed")
-        if b["candidate_id"] != f"C-{sha}-{b['_seq']}":
+        if b["candidate_id"] != self._candidate_id(st, gate, sha, b["_seq"]):
             raise Denied("build id doesn't match its fingerprint and place in the book")
         if data is None:
             try:
@@ -3006,6 +3057,9 @@ class Referee:
         gdef = self._gate(st, gate)
         if self._needs_art(gdef) and not b["art_ref"]:
             raise Denied(f"{gate} needs an art approval: the build must name its art revision")
+        bad = self._job_card_problem(st, gdef, b["art_ref"])
+        if bad:
+            raise Denied(bad)
         if b["art_ref"] is not None:
             self._art_problem(b["art_ref"])
         for c in st["candidates"].values():
@@ -3166,6 +3220,9 @@ class Referee:
             raise Denied("approval does not match this gate and build")
         if self._needs_art(self._gate(st, b["gate"])) and not b["art_ref"]:
             raise Denied("art gate: the approval must name the art revision")
+        bad = self._job_card_problem(st, self._gate(st, b["gate"]), b["art_ref"])
+        if bad:
+            raise Denied(bad)
         if cand.get("art_ref") != b["art_ref"]:
             raise Denied("approval is for a different art revision")
         if b["art_ref"] is not None:
@@ -3174,11 +3231,104 @@ class Referee:
     def _v_ASSIGN(self, st, b, ts):
         self._responsive(st, b["by"])
         g = self._gate(st, b["gate"])
+        if g.get("job_card_sha256") is not None:
+            raise Denied(f"{b['gate']} is a job: its reviewers are set by its tapped card; open a new card to change them")
+        who = st["actors"].get(b["by"], {})
+        if who.get("signer") != "webauthn" or who.get("role") not in g.get("required_approvals", []):
+            raise Denied(f"{b['by']} ({who.get('role')}) has no approval authority to assign at {b['gate']}: "
+                         f"an assignment is a tap by a person who can approve there")
         if b["role"] not in g.get("required_roles", []):
             raise Denied(f"{b['gate']} has no '{b['role']}' role to assign")
         r = st["actors"].get(b["reviewer"])
         if not r or r.get("kind") != "reviewer" or r.get("role") != b["role"]:
             raise Denied(f"{b['reviewer']} is not a registered {b['role']}")
+
+    def _v_HOLD_RELEASE(self, st, b, ts):
+        """v0.40: the person whose kept decision holds a gate can release that hold with a new tap naming
+        the gate, without approving anything (e.g. when no build there can be decided any more)."""
+        if set(b) - {"_seq"} != {"gate", "held_counter", "nonce", "by", "sig"}:
+            raise Denied("a hold release holds exactly the gate, the held decision's counter, a one-time number, "
+                         "who tapped and the tap")
+        if type(b["held_counter"]) is not int:
+            raise Denied("the held decision's counter must be a whole number")
+        self._responsive(st, b["by"])
+        g = self._gate(st, b["gate"])
+        who = st["actors"].get(b["by"], {})
+        if who.get("signer") != "webauthn" or who.get("role") not in g.get("required_approvals", []):
+            raise Denied(f"{b['by']} ({who.get('role')}) has no approval authority at {b['gate']}")
+        h = self._held(st, b["gate"])
+        if h is None or h["who"] != b["by"] or h["counter"] != b["held_counter"]:
+            raise Denied(f"{b['gate']} is not held by that decision of {b['by']}: nothing to release")
+
+    @staticmethod
+    def _candidate_id(st, gate, sha, seq):
+        """A build's id: its fingerprint and place in the book; at a job (v0.40) also its card's digest, so a
+        review or a yes signed over the id can only ever count for that card."""
+        g = st["policy"]["gates"].get(gate) if isinstance(gate, str) else None
+        card = g.get("job_card_sha256") if isinstance(g, dict) else None
+        return f"C-{sha}-{seq}" + (f"-J{card}" if card else "")
+
+    def _job_gate(self, st, b):
+        """The gate a job card opens: the rulebook's In-Flight wrapper, the card's title and tests."""
+        g = json.loads(json.dumps(st["policy"]["job_template"]))
+        g["title"] = b["title"]
+        g["needs_art_ref"] = True                  # every build and the final tap cite the card's target list
+        g["job_card_sha256"] = sha256_hex(self._job_manifest(st, b))
+        return g
+
+    @staticmethod
+    def _job_manifest(st, b):
+        """The card's target list as a file: exactly what was tapped, for this install. A job build hands
+        these bytes over as its art file, so the build and the final tap cite this card and no other."""
+        return _canon({"kind": "job_card", "install": st["install"],
+                       **{k: b[k] for k in ("job", "title", "targets", "reviewers", "by", "nonce")}}).encode()
+
+    def _job_card_problem(self, st, gdef, art_ref):
+        want = gdef.get("job_card_sha256")
+        if want is not None and art_ref != want:
+            return "a job build and its final tap must cite this job's card (its target list) as the art file"
+        return None
+
+    def _v_JOB_CARD(self, st, b, ts):
+        """v0.40: a person taps a job card to open a new In-Flight job. The card names the job and
+        locks its targets (name + SHA-256 each). The rule file never changes; a card can't be edited
+        or reused -- new targets need a new card."""
+        if set(b) - {"_seq"} != set(JOB_CARD_KEYS) | {"sig"}:
+            raise Denied("a job card record holds exactly job, title, targets, reviewers, nonce, who tapped and the tap")
+        self._responsive(st, b["by"])
+        t = st["policy"].get("job_template")
+        if not isinstance(t, dict):
+            raise Denied("this rulebook has no In-Flight job template: job cards are off")
+        who = st["actors"].get(b["by"], {})
+        if who.get("role") not in t["required_approvals"]:
+            raise Denied(f"{b['by']} ({who.get('role')}) has no approval authority to open a job")
+        if who.get("signer") != "webauthn":
+            raise Denied(f"a job card must be tapped on a registered person's security key; {b['by']} is not one")
+        job = b["job"]
+        if not (isinstance(job, str) and JOB_RE.fullmatch(job)):
+            raise Denied("a job name is JOB- then 1-48 letters, digits, - or _")
+        if job.casefold() in {n.casefold() for n in st["policy"]["gates"]}:
+            raise Denied(f"{job} already exists: a job card can't be changed or reused; open a new card")
+        if not (isinstance(b["title"], str) and 1 <= len(b["title"]) <= 200):
+            raise Denied("a job card needs a title (1-200 characters)")
+        tg = b["targets"]
+        if not (isinstance(tg, list) and 1 <= len(tg) <= JOB_MAX_TARGETS):
+            raise Denied(f"a job card locks 1-{JOB_MAX_TARGETS} targets")
+        names = set()
+        for x in tg:
+            if not (isinstance(x, dict) and set(x) == {"name", "sha256"} and isinstance(x["name"], str)
+                    and 1 <= len(x["name"]) <= 300 and _is_sha(x["sha256"])):
+                raise Denied("each target is exactly {name, sha256}")
+            if x["name"].casefold() in names:
+                raise Denied(f"target {x['name']} is listed twice")
+            names.add(x["name"].casefold())
+        rv = b["reviewers"]
+        if not (isinstance(rv, dict) and set(rv) == set(t["required_roles"])):
+            raise Denied(f"a job card names exactly one reviewer for each role: {sorted(t['required_roles'])}")
+        for role, who in rv.items():
+            r = st["actors"].get(who) if isinstance(who, str) else None
+            if not r or r.get("kind") != "reviewer" or r.get("role") != role:
+                raise Denied(f"{who} is not a registered {role}")
 
     def _v_DECIDING(self, st, b, ts):
         """The first half of a yes: every check, at the outside copy the referee issued."""
@@ -3279,6 +3429,8 @@ class Referee:
 
     def _replay_inner(self, es, skip=()):
         g0 = es[0]["body"]
+        if not isinstance(g0, dict) or "_seq" in g0:
+            raise Denied("fail closed: the start record carries the referee's own sequence field")
         if not _is_sha(g0.get("install_salt")):
             raise Denied("fail closed: the start record has no install salt (an older setup): set up again")
         raw, policy = self._policy_read()
@@ -3288,10 +3440,10 @@ class Referee:
             raise Denied("fail closed: policy malformed")
         st = {"policy": policy, "actors": json.loads(json.dumps(g0.get("actors", {}))), "mode": g0.get("mode"),
               "install": es[0]["hash"], "grants": {}, "revoked": set(), "candidates": {},
-              "results": {}, "reviews": {}, "approvals": {}, "nonces": set(), "assigned": {}, "wa_counters": {},
+              "results": {}, "reviews": {}, "approvals": {}, "nonces": set(), "assigned": {}, "wa_counters": {}, "wa_decided": {}, "released": set(),
               "authorized": {}, "stale": set(), "stale_seq": {}, "failed_builds": {},
               "blocked": {}, "escalations": [], "incidents": [], "grant_uses": [],
-              "head": es[-1]["hash"], "seq": es[-1]["seq"], "assigned_seq": {}, "deciding": None, "pending": None, "auth_prev": {},
+              "head": es[-1]["hash"], "seq": es[-1]["seq"], "assigned_seq": {}, "jobs": {}, "deciding": None, "pending": None, "auth_prev": {},
               "void_next": self._void_skips(es)
                            | ({es[-1]["seq"]} if es[-1]["type"] == "CANDIDATE" else set()) | set(skip),
               "prev_seq": 0, "prev_hash": es[0]["hash"], "prev_ts": es[0]["ts"], "voided": set(),
@@ -3308,6 +3460,8 @@ class Referee:
             t, b, n, ts = e["type"], e["body"], e["seq"], e["ts"]
             st["prev_seq"], st["prev_hash"], st["prev_ts"] = es[i - 1]["seq"], es[i - 1]["hash"], es[i - 1]["ts"]
             try:
+                if not isinstance(b, dict) or "_seq" in b:
+                    raise Denied("a record body may not carry the referee's own sequence field")
                 self._apply(st, t, dict(b, _seq=n), n, ts)
                 if t in self.RECEIPT_TYPES:
                     self._check_receipt(t, b, n)
@@ -3376,6 +3530,8 @@ class Referee:
                 self._fail_build(st, cand, "review", f"review FAIL by {b['reviewer']}", n)
         elif t == "APPROVAL":
             self._v_APPROVAL(st, b, ts)
+            if b["by"] in st["wa_counters"]:
+                st["wa_decided"][(b["by"], b["gate"])] = st["wa_counters"][b["by"]]
             cand = st["candidates"][b["candidate_id"]]
             st["approvals"].setdefault((b["gate"], b["candidate_id"]), []).append(b)
             if b["decision"] != "approve":
@@ -3393,6 +3549,18 @@ class Referee:
                 # any later assignment (a new person, or the same one re-signed) re-opens it and
                 # everything after it, exactly as it would block a yes not yet given
                 self._apply_stale(st, self._closure(st["policy"], b["gate"]), n)
+        elif t == "HOLD_RELEASE":
+            self._v_HOLD_RELEASE(st, b, ts)
+            st["released"].add((b["by"], b["gate"], b["held_counter"]))
+            # whatever was decided there before the held decision is not trusted again: a fresh yes is needed
+            self._apply_stale(st, self._closure(st["policy"], b["gate"]), n)
+        elif t == "JOB_CARD":
+            self._v_JOB_CARD(st, b, ts)
+            st["policy"]["gates"][b["job"]] = self._job_gate(st, b)
+            st["jobs"][b["job"]] = {k: b[k] for k in JOB_CARD_KEYS + ("sig",)}
+            for role, who in b["reviewers"].items():     # the same tap assigns the job's reviewers
+                st["assigned"][(b["job"], role)] = who
+                st["assigned_seq"][(b["job"], role)] = n
         elif t == "DECIDING":
             self._v_DECIDING(st, b, ts)
             st["deciding"] = b
@@ -3589,6 +3757,9 @@ class Referee:
                 return "the build file is gone"
         if self._needs_art(g) and not cand.get("art_ref"):
             return "art gate with no art revision"
+        bad = self._job_card_problem(st, g, cand.get("art_ref"))
+        if bad:
+            return bad
         if cand.get("art_ref"):
             try:
                 self._art_problem(cand["art_ref"])
@@ -3716,6 +3887,54 @@ class Referee:
         return self._live("ASSIGN", {"gate": gate, "role": role, "reviewer": reviewer, "nonce": nonce,
                                      "by": human_id, "sig": sig})
 
+    def add_job_card(self, human_id, job, title, targets, reviewers, nonce, sig):
+        """v0.40 Phase One (Referee In-Flight): ONE tap opens job gate `job` from the rulebook's
+        job_template, locks its targets and assigns its reviewers (role -> reviewer).
+        Signed fields: job, title, targets, reviewers, nonce. A retry of the very same card after an
+        unclear write returns the card already in the book (nothing is written twice)."""
+        try:                                       # frozen: the caller can't change it mid-write
+            body = json.loads(json.dumps({"job": job, "title": title, "targets": targets, "reviewers": reviewers,
+                                          "nonce": nonce, "by": human_id, "sig": sig}))
+        except (TypeError, ValueError):
+            raise Denied("a job card must be plain data")
+        with self._locked():                       # a retry after an unclear write: the card is already in the
+            have = self._snapshot()[1]["jobs"].get(body["job"]) if isinstance(body["job"], str) else None
+            if have is not None and have == {k: body[k] for k in JOB_CARD_KEYS + ("sig",)}:
+                try:                               # book -- acknowledged only once THAT copy is on disk: one
+                    with open(self.ledger_path, "r+b") as f:  # handle is synced and then read back
+                        os.fsync(f.fileno())
+                        f.seek(0)
+                        raw = f.read()
+                except OSError as e:
+                    raise Denied(f"the card is in the book but the book can't be made durable right now "
+                                 f"({type(e).__name__}): retry")
+                try:                               # the synced bytes must be a valid, stamped book holding
+                    es = self._verify_text(raw.decode("utf-8"), self._key())   # exactly this signed card
+                except UnicodeDecodeError:
+                    raise Denied("the synced book can't be read back: retry")
+                if not any(e["type"] == "JOB_CARD" and e["body"] == have for e in es):
+                    raise Denied("the card could not be read back from the synced book: retry")
+                return {"type": "JOB_CARD", "body": have, "already": True}
+        return self._live("JOB_CARD", body)
+
+    def release_hold(self, human_id, gate, held_counter, nonce, sig):
+        """The person whose kept decision (key counter `held_counter`) holds `gate` taps to release that one
+        hold (signed: gate, held_counter, nonce). The gate and everything after it go stale: a fresh yes is
+        needed before anything there counts again."""
+        return self._live("HOLD_RELEASE", {"gate": gate, "held_counter": held_counter, "nonce": nonce,
+                                           "by": human_id, "sig": sig})
+
+    def job_card(self, job):
+        """The tapped card for a job (its locked targets), or None."""
+        return self.state()["jobs"].get(job)
+
+    def job_manifest(self, job):
+        """The bytes a job build hands over as its art file (the card's target list)."""
+        st = self.state()
+        if job not in st["jobs"]:
+            raise Denied(f"no job card {job}")
+        return self._job_manifest(st, st["jobs"][job])
+
     def request_grant(self, actor_id, gate, actions, ttl_s=3600, nonce=None, sig=None):
         actions = [a for a in list(actions)]
         if not isinstance(ttl_s, (int, float)) or isinstance(ttl_s, bool) or not math.isfinite(ttl_s):
@@ -3759,7 +3978,8 @@ class Referee:
             entries, st = self._snapshot()
             g = st["grants"].get(grant_id)
             body = {"grant_id": grant_id, "artifact_sha256": sha, "art_ref": art_ref, "deps": deps, "nonce": nonce,
-                    "candidate_id": f"C-{sha}-{st['seq'] + 1}", "gate": g["gate"] if g else None, "by": actor_id,
+                    "candidate_id": self._candidate_id(st, g["gate"] if g else None, sha, st["seq"] + 1),
+                    "gate": g["gate"] if g else None, "by": actor_id,
                     "artifact_path": os.path.abspath(artifact_path), "sig": sig}
 
             self._secret_safe("CANDIDATE", body)  # caller values checked BEFORE anything is kept

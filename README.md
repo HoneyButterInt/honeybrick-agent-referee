@@ -6,7 +6,7 @@ A sign-off gate for AI agent pipelines. Agents can build, test and ship work on 
 
 Two phases:
 - **Phase Zero: Referee Pre-Flight Check.** The referee is installed and proven before any work starts (gate `L0`). Done once per install: after you pull it down, the referee runs its full test suite (a couple of minutes) and a person signs off. It only reruns if the referee changes or is installed somewhere new.
-- **Phase One: Referee In-Flight.** Each job you ask for gets its own gate, its targets locked by a human sign-off, and is checked until it's done. No setup check is needed per job.
+- **Phase One: Referee In-Flight.** Each job starts with a **Flight Plan**: one security-key tap locks its targets and names its checker. Building then runs with no taps until **Flight Landing Cleared**, the final tap. A **Flight Ground Hold** stops a job until a person taps to clear it. The rule file never changes for a new job, so no setup check is needed per job.
 
 ## License
 

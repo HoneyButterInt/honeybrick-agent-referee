@@ -1419,5 +1419,25 @@
   }
  },
  "approved_dependencies": [],
- "approved_dependencies_note": "Each approved dependency must be pinned as {name, sha256}. None are pinned yet; named so far: engine-5.9, python-stdlib (not approved until the owner pins their digests)."
+ "approved_dependencies_note": "Each approved dependency must be pinned as {name, sha256}. None are pinned yet; named so far: engine-5.9, python-stdlib (not approved until the owner pins their digests).",
+ "job_template": {
+  "requires_gates": [
+   "L0"
+  ],
+  "required_roles": [
+   "inspector"
+  ],
+  "required_tests": [
+   "JOB-CHECK"
+  ],
+  "needs_review": true,
+  "required_approvals": [
+   "human_sign_off"
+  ],
+  "allowed_actions": [
+   "build",
+   "submit",
+   "test"
+  ]
+ }
 }

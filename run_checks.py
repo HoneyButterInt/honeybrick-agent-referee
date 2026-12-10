@@ -5228,6 +5228,298 @@ def _leaf_ku_problem(m):
 
 
 
+# ---------------- Phase One: Referee In-Flight -- tapped job cards (v0.40) ----------------
+
+def _jc_world(**kw):
+    """The rulebook's job template rests on FIXTURE-A here (L0 needs the real 55); its base check is FX-2."""
+    def edit(pol):
+        pol["job_template"]["requires_gates"] = ["FIXTURE-A"]
+        pol["job_template"]["required_tests"] = ["FX-2"]
+        if kw.get("edit"):
+            kw["edit"](pol)
+    return World(policy_edit=edit)
+
+
+def _targets(*names):
+    return [{"name": n, "sha256": sha256_hex(n.encode())} for n in names]
+
+
+def _card(w, job, title="first job", targets=None, who="signoff", sig=None, n=None, reviewers=None):
+    n = n or nonce()
+    tg = targets if targets is not None else _targets("item_01.bin", "item_02.bin")
+    rv = reviewers if reviewers is not None else {"inspector": "producer"}
+    p = {"job": job, "title": title, "targets": tg, "reviewers": rv, "nonce": n}
+    s = sig(p) if callable(sig) else (sig or w.sig(who, p))
+    why = denied(lambda: w.r.add_job_card(who, job, title, tg, rv, n, s))
+    if why is None:
+        w.save_anchor()
+    return why, n
+
+
+def _cite_card(w, job, label=None):
+    """Put the card's target list where a builder hands over its art file; returns the label to cite."""
+    label = label or f"card-{job}"
+    path = os.path.join(w.d, "art", f"{label}.png")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, "wb").write(w.r.job_manifest(job))
+    return label
+
+
+def _job_build(w, job, tag="j"):
+    c, _ = w.build(job, tag, art_ref=_cite_card(w, job))
+    return c
+
+
+@extra("JC-01", "In-Flight: one tap opens a job from the template (targets locked, inspector assigned); it runs the whole gate and the rule file never changes")
+def jc01():
+    w = _jc_world()
+    pol_before = sha256_hex(open(w.policy_path, "rb").read())
+    why, n = _card(w, "JOB-ALPHA")
+    st = w.r.state()
+    g = st["policy"]["gates"].get("JOB-ALPHA", {})
+    early = denied(lambda: w.grant("builder", "JOB-ALPHA", ["build", "submit"]))
+    c0, _ = w.ready_a(); w.authorize("FIXTURE-A", c0)
+    c = _job_build(w, "JOB-ALPHA")                     # no separate assignment tap: the card assigned the inspector
+    w.result(c, "FX-2"); w.review(c)
+    no_tap = denied(lambda: w.authorize("JOB-ALPHA", c))
+    lbl = _cite_card(w, "JOB-ALPHA")
+    w.approve("signoff", "JOB-ALPHA", c, art_ref=lbl); w.authorize("JOB-ALPHA", c)
+    st2 = w.new_referee().state()
+    bad = all_ok(("card accepted", why is None, why),
+                 ("gate built from the template", g.get("requires_gates") == ["FIXTURE-A"] and g.get("required_tests") == ["FX-2"]
+                  and g.get("needs_review") is True and g.get("required_approvals") == ["human_sign_off"]
+                  and g.get("title") == "first job" and g.get("needs_art_ref") is True, g),
+                 ("targets locked on the card", w.r.job_card("JOB-ALPHA")["targets"] == _targets("item_01.bin", "item_02.bin"), ""),
+                 ("the card assigned the inspector", st["assigned"].get(("JOB-ALPHA", "inspector")) == "producer", st["assigned"]),
+                 ("no work before the prerequisite", bool(early) and "FIXTURE-A" in early, early),
+                 ("no yes without the person's tap", bool(no_tap) and "human_sign_off" in no_tap, no_tap),
+                 ("job authorized, fresh re-read agrees", "JOB-ALPHA" in st2["authorized"] and "JOB-ALPHA" in st2["jobs"], list(st2["authorized"])),
+                 ("board shows the job", "JOB-ALPHA: Authorized" in w.r.board(), w.r.board()),
+                 ("rule file untouched", sha256_hex(open(w.policy_path, "rb").read()) == pol_before, ""),
+                 ("card nonce spent", n in st2["nonces"], ""))
+    return bad or ("PASS-SIM", "tapped card opened JOB-ALPHA from the template; full gate ran; rule file unchanged")
+
+
+@extra("JC-02", "In-Flight: only a person's security-key tap opens a job, for exactly that card; bad names, repeats, edits, targets and reviewers are refused with nothing written; a same-card retry is not written twice")
+def jc02():
+    w = _jc_world()
+    worker, _ = _card(w, "JOB-A", who="builder")
+    helper, _ = _card(w, "JOB-A2", who="helper")
+    other, n1 = _card(w, "JOB-B", sig=lambda p: w.sig("signoff", dict(p, title="something else")))
+    swapped, _ = _card(w, "JOB-C", sig=lambda p: w.sig("signoff", dict(p, targets=_targets("other.bin"))))
+    name, _ = _card(w, "ALPHA")
+    long_, _ = _card(w, "JOB-" + "x" * 60)
+    empty, _ = _card(w, "JOB-D", targets=[])
+    badsha, _ = _card(w, "JOB-E", targets=[{"name": "a", "sha256": "nope"}])
+    extra_f, _ = _card(w, "JOB-F", targets=[{"name": "a", "sha256": "0" * 64, "why": "x"}])
+    twice, _ = _card(w, "JOB-G", targets=_targets("a.bin", "A.bin"))
+    fold, _ = _card(w, "JOB-G2", targets=_targets("straße.bin", "STRASSE.bin"))
+    notitle, _ = _card(w, "JOB-I", title="")
+    norev, _ = _card(w, "JOB-K", reviewers={})
+    badrev, _ = _card(w, "JOB-L", reviewers={"inspector": "builder"})
+    under, _ = _card(w, "JOB-_under")
+    ok, n2 = _card(w, "JOB-ALPHA")
+    tg = _targets("item_01.bin", "item_02.bin")
+    p = {"job": "JOB-ALPHA", "title": "first job", "targets": tg, "reviewers": {"inspector": "producer"}, "nonce": n2}
+    lines_before = len(w.lines())
+    orig = w.r.job_card("JOB-ALPHA")["sig"]
+    retry = denied(lambda: w.r.add_job_card("signoff", "JOB-ALPHA", "first job", tg, {"inspector": "producer"}, n2, orig))
+    lines_after = len(w.lines())
+    forged_retry = denied(lambda: w.r.add_job_card("signoff", "JOB-ALPHA", "first job", tg, {"inspector": "producer"}, n2,
+                                                   "wa1:00"))
+    again, _ = _card(w, "JOB-ALPHA", targets=_targets("item_09.bin"))
+    case, _ = _card(w, "JOB-alpha")
+    replay = denied(lambda: w.r.add_job_card("signoff", "JOB-NEW", "first job", _targets("x"), {"inspector": "producer"}, n2,
+        w.sig("signoff", {"job": "JOB-NEW", "title": "first job", "targets": _targets("x"),
+                          "reviewers": {"inspector": "producer"}, "nonce": n2})))
+    st = w.new_referee().state()
+    bad = all_ok(("a worker can't open a job", bool(worker) and "human" in worker, worker),
+                 ("a person with no authority can't", bool(helper) and "authority" in helper, helper),
+                 ("a tap for another card refused", bool(other) and "signature" in other, other),
+                 ("swapped targets refused", bool(swapped) and "signature" in swapped, swapped),
+                 ("name must start JOB-", bool(name) and "JOB-" in name, name),
+                 ("over-long name refused", bool(long_) and "JOB-" in long_, long_),
+                 ("a name may start with _ after JOB-", under is None, under),
+                 ("no targets refused", bool(empty) and "targets" in empty, empty),
+                 ("bad fingerprint refused", bool(badsha) and "sha256" in badsha, badsha),
+                 ("extra target field refused", bool(extra_f) and "sha256" in extra_f, extra_f),
+                 ("same target twice refused", bool(twice) and "twice" in twice, twice),
+                 ("same target in any letter case refused", bool(fold) and "twice" in fold, fold),
+                 ("title required", bool(notitle) and "title" in notitle, notitle),
+                 ("reviewer required", bool(norev) and "reviewer" in norev, norev),
+                 ("reviewer must be a registered inspector", bool(badrev) and "not a registered inspector" in badrev, badrev),
+                 ("good card accepted", ok is None, ok),
+                 ("the same card again is not written twice", retry is None and lines_after == lines_before, retry),
+                 ("a retry with another signature is not taken as the card", bool(forged_retry), forged_retry),
+                 ("a card can't be changed", bool(again) and "already exists" in again, again),
+                 ("or reused in other letter case", bool(case) and "already exists" in case, case),
+                 ("one-time number can't be reused", bool(replay) and "already used" in replay, replay),
+                 ("only the good cards are in the book", sorted(st["jobs"]) == ["JOB-ALPHA", "JOB-_under"], sorted(st["jobs"])),
+                 ("forged taps logged", len(w.incidents("signature")) >= 2, w.incidents("signature")))
+    return bad or ("PASS-SIM", "only an exact tapped card opens a job; every bad card refused, nothing written twice")
+
+
+@extra("JC-03", "In-Flight: the rule file can't name JOB- gates, rest a gate on one, or weaken the job template")
+def jc03():
+    out = []
+    def try_edit(label, f):
+        try:
+            _jc_world(edit=f)
+            out.append((label, "setup accepted"))
+        except Exception as e:
+            out.append((label, None) if "policy" in str(e).lower() or "malformed" in str(e).lower() else (label, f"{type(e).__name__}: {e}"))
+    def g(pol):
+        pol["gates"]["JOB-SNEAK"] = dict(pol["gates"]["FIXTURE-C"])
+    def g2(pol):
+        pol["gates"]["job-sneak"] = dict(pol["gates"]["FIXTURE-C"])
+    def g3(pol):
+        pol["gates"]["FIXTURE-C"]["requires_gates"] = ["JOB-LATER"]
+    try_edit("JOB- gate in the rule file", g)
+    try_edit("job- gate in any letter case", g2)
+    try_edit("a rulebook gate resting on a job", g3)
+    try_edit("no review", lambda p: p["job_template"].update(needs_review=False))
+    try_edit("no tap", lambda p: p["job_template"].update(required_approvals=[]))
+    try_edit("no prerequisite", lambda p: p["job_template"].update(requires_gates=[]))
+    try_edit("missing prerequisite", lambda p: p["job_template"].update(requires_gates=["NOPE"]))
+    try_edit("template has no base checks", lambda p: p["job_template"].update(required_tests=[]))
+    try_edit("template drops the card citation", lambda p: p["job_template"].update(needs_art_ref=False))
+    try_edit("unknown template setting", lambda p: p["job_template"].update(skip_checks=True))
+    wrong = [f"{l}: {r}" for l, r in out if r is not None]
+    return ("FAIL", "; ".join(wrong)) if wrong else ("PASS-SIM", "every weakened rule file refused at setup")
+
+
+@extra("JC-04", "In-Flight: with no job template in the rule file, job cards are off")
+def jc04():
+    w = World(policy_edit=lambda pol: pol.pop("job_template", None))
+    why, _ = _card(w, "JOB-ALPHA")
+    st = w.r.state()
+    bad = all_ok(("card refused", bool(why) and "job cards are off" in why, why),
+                 ("nothing opened", not st["jobs"] and "JOB-ALPHA" not in st["policy"]["gates"], ""))
+    return bad or ("PASS-SIM", why)
+
+
+@extra("JC-05", "In-Flight: when the prerequisite is re-opened every job on it goes stale; new targets need a new card, which is its own gate")
+def jc05():
+    w = _jc_world()
+    c0, _ = w.ready_a(); w.authorize("FIXTURE-A", c0)
+    _card(w, "JOB-ALPHA")
+    c = _job_build(w, "JOB-ALPHA"); w.result(c, "FX-2"); w.review(c)
+    w.approve("signoff", "JOB-ALPHA", c, art_ref=_cite_card(w, "JOB-ALPHA")); w.authorize("JOB-ALPHA", c)
+    _card(w, "JOB-BETA", targets=_targets("item_03.bin"))
+    w.r.invalidate("FIXTURE-A", "rule review")
+    w.save_anchor()
+    st = w.new_referee().state()
+    shut = denied(lambda: w.grant("builder", "JOB-BETA", ["build", "submit"]))
+    bad = all_ok(("the job went stale with its prerequisite", "JOB-ALPHA" in st["stale"], st["stale"]),
+                 ("the new card is its own gate", "JOB-BETA" in st["jobs"] and "JOB-BETA" not in st["authorized"], ""),
+                 ("no work while the prerequisite is open", bool(shut), shut),
+                 ("board shows it", "JOB-ALPHA: Stale" in w.r.board(), w.r.board()))
+    return bad or ("PASS-SIM", "re-opening the prerequisite re-opens every job on it; each card is its own gate")
+
+
+@extra("JC-06", "In-Flight: a job build and its final tap must cite that job's own card; another card, a plain art file or none is refused")
+def jc06():
+    w = _jc_world()
+    c0, _ = w.ready_a(); w.authorize("FIXTURE-A", c0)
+    _card(w, "JOB-ALPHA"); _card(w, "JOB-BETA", targets=_targets("item_03.bin"))
+    none_ = denied(lambda: w.build("JOB-ALPHA", "n"))
+    plain = denied(lambda: w.build("JOB-ALPHA", "p", art_ref="sheet"))
+    beta = denied(lambda: w.build("JOB-ALPHA", "b", art_ref=_cite_card(w, "JOB-BETA")))
+    c = _job_build(w, "JOB-ALPHA"); w.result(c, "FX-2"); w.review(c)
+    wrong_tap, _ = _try_approve(w, "signoff", c, gate="JOB-ALPHA", art_ref=w.art_sha(_cite_card(w, "JOB-BETA"))[0])
+    no_ref, _ = _try_approve(w, "signoff", c, gate="JOB-ALPHA")
+    w.approve("signoff", "JOB-ALPHA", c, art_ref=_cite_card(w, "JOB-ALPHA")); w.authorize("JOB-ALPHA", c)
+    bad = all_ok(("no card cited refused", bool(none_), none_),
+                 ("a plain art file refused", bool(plain) and "card" in plain, plain),
+                 ("another job's card refused", bool(beta) and "card" in beta, beta),
+                 ("a final tap citing another card refused", bool(wrong_tap), wrong_tap),
+                 ("a final tap citing nothing refused", bool(no_ref), no_ref),
+                 ("its own card goes through", "JOB-ALPHA" in w.r.state()["authorized"], ""))
+    return bad or ("PASS-SIM", "builds and final taps are bound to their own job card")
+
+
+@extra("JC-07", "In-Flight: a job's reviewers are set only by its card; at a rulebook gate an assignment needs a tap with approval authority; a tap on a job card does not lift or overtake a hold, a decision naming the gate does")
+def jc07():
+    w = _jc_world()
+    _card(w, "JOB-ALPHA")
+    at_job = denied(lambda: w.assign("JOB-ALPHA", "inspector", "gemini_rev"))
+    helper = denied(lambda: w.assign("FIXTURE-C", "skeptic", "skeptic", by="helper"))
+    ca, cc = _two_ready(w)
+    w.r._keep_record("APPROVAL_BATCH", {"by": "signoff", "sig": _batch_tap(w, "signoff", [_item("FIXTURE-C", cc, "reject"),
+                     {"gate": "FIXTURE-A", "candidate_id": "c-none", "decision": "approve", "nonce": nonce(), "art_ref": None}])})
+    w.new_referee().state()
+    _card(w, "JOB-BETA", targets=_targets("item_03.bin"))       # a newer tap, but no decision at FIXTURE-C
+    still = denied(lambda: w.authorize("FIXTURE-C", cc))
+    first, _ = _try_approve(w, "signoff", ca)                  # a decision naming FIXTURE-A lifts A's hold
+    still_c = denied(lambda: w.authorize("FIXTURE-C", cc))
+    # a kept rejection, then an unrelated tap: the rejection is not overtaken, it holds its gate
+    w2 = _jc_world()
+    a2, c2 = _two_ready(w2)
+    it = _item("FIXTURE-C", c2, "reject")
+    kept = dict(it, by="signoff", sig=_tap(w2, "signoff", it))
+    _card(w2, "JOB-GAMMA")
+    w2.r._keep_record("APPROVAL", kept)
+    st2 = w2.new_referee().state()
+    bad = all_ok(("no reassignment at a job", bool(at_job) and "card" in at_job, at_job),
+                 ("a person without authority can't assign", bool(helper) and "authority" in helper, helper),
+                 ("a job card tap does not lift the hold", bool(still) and "held" in still, still),
+                 ("a decision naming A lifts A's hold", first is None, first),
+                 ("C stays held until decided", bool(still_c) and "held" in still_c, still_c),
+                 ("a job card tap does not overtake a kept rejection", bool(st2["candidates"][c2].get("failed"))
+                  or any(i.get("held") for i in st2["incidents"]), st2["incidents"]))
+    return bad or ("PASS-SIM", "reviewers fixed by the card; holds lift only on a decision naming the gate")
+
+
+@extra("JC-08", "In-Flight: the person holding a gate can release the hold with a tap naming it; nobody else can; a kept rejection citing another card never holds a job; a record body carrying the referee's sequence field fails the read")
+def jc08():
+    w = World()
+    ca, cc = _two_ready(w)
+    w.r._keep_record("APPROVAL_BATCH", {"by": "signoff", "sig": _batch_tap(w, "signoff", [_item("FIXTURE-C", cc, "reject"),
+                     {"gate": "FIXTURE-A", "candidate_id": "c-none", "decision": "approve", "nonce": nonce(), "art_ref": None}])})
+    w.new_referee().state()
+    held_c = next(i["held"]["counter"] for i in w.r.state()["incidents"] if i.get("held"))
+    def rel(who, gate, hc=None):
+        n = nonce(); hc = held_c if hc is None else hc
+        return denied(lambda: w.r.release_hold(who, gate, hc, n, w.sig(who, {"gate": gate, "held_counter": hc, "nonce": n})))
+    wrong_c = rel("signoff", "FIXTURE-C", held_c + 50)
+    other = rel("signoff_backup", "FIXTURE-C")
+    helper = rel("helper", "FIXTURE-C")
+    free = rel("signoff", "FIXTURE-B")
+    ok = rel("signoff", "FIXTURE-C")
+    after = denied(lambda: w.r.release_hold("signoff", "FIXTURE-C", held_c, nonce(), "wa1:00"))
+    st = w.new_referee().state()
+    c_open = denied(lambda: w.r._not_held(st, "FIXTURE-C"))
+    # a kept job rejection citing another card
+    j = _jc_world()
+    c0, _ = j.ready_a(); j.authorize("FIXTURE-A", c0)
+    _card(j, "JOB-ALPHA"); _card(j, "JOB-BETA", targets=_targets("item_03.bin"))
+    cj = _job_build(j, "JOB-ALPHA"); j.result(cj, "FX-2"); j.review(cj)
+    it = {"gate": "JOB-ALPHA", "candidate_id": cj, "decision": "reject", "nonce": nonce(),
+          "art_ref": j.art_sha(_cite_card(j, "JOB-BETA"))[0]}
+    j.r._keep_record("APPROVAL", dict(it, by="signoff", sig=_tap(j, "signoff", it)))
+    stj = j.new_referee().state()
+    not_held = j.r._held(stj, "JOB-ALPHA") is None and not stj["candidates"][cj].get("failed")
+    # a stored record whose body carries _seq
+    t = World()
+    c1, _ = t.ready_a()
+    def add_seq(lines):
+        e = json.loads(lines[-1]); e["body"]["_seq"] = 999
+        return lines[:-1] + [json.dumps(e)]
+    t.tamper(add_seq)
+    caught = denied(lambda: t.new_referee().state())
+    bad = all_ok(("another key can't release", bool(other), other),
+                 ("a person without authority can't", bool(helper), helper),
+                 ("nothing to release where nothing is held", bool(free) and "not held" in free, free),
+                 ("a release must name the held decision", bool(wrong_c) and "not held by that decision" in wrong_c, wrong_c),
+                 ("the holder releases with a tap", ok is None, ok),
+                 ("the released gate needs a fresh yes", "FIXTURE-C" in st["stale"], st["stale"]),
+                 ("job build ids carry the card", cj.endswith("-J" + j.r.state()["policy"]["gates"]["JOB-ALPHA"]["job_card_sha256"]), cj),
+                 ("the gate is free after the release", c_open is None, c_open),
+                 ("a kept rejection for another card holds nothing", not_held, [i for i in stj["incidents"]]),
+                 ("a body with a sequence field fails the read", bool(caught), caught))
+    return bad or ("PASS-SIM", "hold release needs the holder's tap; wrong-card rejections are set aside; raw _seq refused")
+
+
 EXPECTED_EXTRA = ["R2-01", "R2-02", "R2-04", "R2-08", "R2-09", "R2-12", "R2-15", "R2-16",
                   "R3-01", "R3-02", "R3-03", "R3-04", "R3-05", "R3-07", "R3-08", "R3-09", "R3-10", "R3-11",
                   "R4-01", "R4-02", "R4-03", "R2-06", "R5-01", "R5-02", "R5-03", "R5-04", "R5-05",
@@ -5246,7 +5538,8 @@ EXPECTED_EXTRA = ["R2-01", "R2-02", "R2-04", "R2-08", "R2-09", "R2-12", "R2-15",
                   "R21-01", "R21-02", "R21-03", "R22-01", "R22-02", "R22-03", "R23-01", "R23-02", "R24-01", "R24-02", "R24-03", "R24-04", "R25-01", "R25-02", "R25-03", "R25-04", "R25-05", "R25-06", "R25-07", "R26-01", "R26-02", "R26-03", "R26-04", "R26-05", "R26-06", "R27-01", "R27-02", "R27-03", "R27-04", "R27-05",
                   "SO-01", "SO-02", "SO-03", "SO-04", "SO-05", "SO-06", "SO-07", "SO-08", "SO-09",
                   "SO-10", "SO-11", "SO-12", "SO-13",
-                  "SO-14", "SO-15", "SO-16", "SO-17", "SO-18", "SO-19", "SO-20", "SO-21", "SO-22", "SO-23", "SO-24", "SO-25", "SO-26", "SO-27", "SO-28", "SO-29", "SO-30", "SO-31", "SO-32"]
+                  "SO-14", "SO-15", "SO-16", "SO-17", "SO-18", "SO-19", "SO-20", "SO-21", "SO-22", "SO-23", "SO-24", "SO-25", "SO-26", "SO-27", "SO-28", "SO-29", "SO-30", "SO-31", "SO-32",
+                  "JC-01", "JC-02", "JC-03", "JC-04", "JC-05", "JC-06", "JC-07", "JC-08"]
 
 
 def run_extra():
